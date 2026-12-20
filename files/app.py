@@ -74,7 +74,7 @@ WELCOME_TEXT = (
     "📌 <b>Qanday ishlatiladi?</b>\n"
     "1. Menga havola (link) yuboring\n"
     "2. <b>🎵 Audio (MP3)</b> yoki <b>🎬 Video (MP4)</b> tugmasini tanlang\n"
-    "    (yoki <b>🔎 Original qo'shiqni topish</b> — videodagi musiqa nomini aniqlayman)\n"
+    "    (yoki <b>🔎 Original qo'shiqni topish</b> — musiqa nomini aniqlayman va MP3 faylini ham yuboraman)\n"
     "3. Bir oz kuting — fayl tayyor bo'ladi! ✅\n\n"
     "⚠️ Telegram cheklovi sababli <b>50 MB</b> dan katta fayllarni yubora olmayman.\n\n"
     "Boshlash uchun havolani yuboring 👇"
@@ -107,12 +107,14 @@ def edit_text(chat_id, message_id, text):
               text=text, parse_mode="HTML")
 
 
-def send_file(chat_id, kind, path, title):
+def send_file(chat_id, kind, path, title, performer=None, filename=None):
     """Faylni multipart orqali yuboradi. kind: 'audio' | 'video'."""
     method, field = ("sendAudio", "audio") if kind == "audio" else ("sendVideo", "video")
     data = {"chat_id": chat_id, "caption": "✅ @AllTypeSaverBot orqali yuklandi"}
     if kind == "audio":
         data["title"] = title[:64]
+        if performer:
+            data["performer"] = performer[:64]
     else:
         data["supports_streaming"] = "true"
 
@@ -120,7 +122,7 @@ def send_file(chat_id, kind, path, title):
         r = requests.post(
             f"{API_URL}/{method}",
             data=data,
-            files={field: (os.path.basename(path), fh)},
+            files={field: (filename or os.path.basename(path), fh)},
             timeout=(10, 600),  # (ulanish, yuklash)
         )
     if not r.ok:
@@ -370,6 +372,12 @@ def song_from_metadata(info):
     }
 
 
+def safe_filename(text, fallback="song"):
+    """Telegramda ko'rinadigan fayl nomi uchun taqiqlangan belgilarni olib tashlaydi."""
+    cleaned = re.sub(r'[\\/:*?"<>|\r\n]+', " ", text).strip()
+    return cleaned[:100] or fallback
+
+
 def send_song_result(chat_id, song):
     text = (f"🎶 <b>{html.escape(song['title'])}</b>\n"
             f"👤 {html.escape(song['artist'])}")
@@ -420,6 +428,18 @@ def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
                 log.info("Yakuniy natija (%s): %s", url, song or "topilmadi")
                 if song:
                     send_song_result(chat_id, song)
+                    # Aniqlash uchun yuklangan audio — qo'shiqning MP3 si sifatida yuboriladi
+                    if os.path.getsize(path) <= TG_FILE_LIMIT:
+                        edit_text(chat_id, status_msg_id, "📤 MP3 yuborilmoqda...")
+                        try:
+                            send_file(chat_id, "audio", path, song["title"],
+                                      performer=song["artist"],
+                                      filename=safe_filename(f"{song['artist']} - {song['title']}") + ".mp3")
+                        except Exception:  # noqa: BLE001
+                            log.exception("Qo'shiq MP3 sini yuborishda xato")
+                            send_text(chat_id, "⚠️ MP3 faylni yuborib bo'lmadi, lekin qo'shiq nomi yuqorida.")
+                    else:
+                        send_text(chat_id, "ℹ️ MP3 fayl 50 MB dan katta, shuning uchun yuborilmadi.")
                     tg("deleteMessage", chat_id=chat_id, message_id=status_msg_id)
                 elif shazam_down:
                     edit_text(chat_id, status_msg_id,
