@@ -21,6 +21,7 @@ import logging
 import os
 import re
 import shutil
+import subprocess
 import threading
 import uuid
 
@@ -103,7 +104,7 @@ def edit_text(chat_id, message_id, text):
 def send_file(chat_id, kind, path, title):
     """Faylni multipart orqali yuboradi. kind: 'audio' | 'video'."""
     method, field = ("sendAudio", "audio") if kind == "audio" else ("sendVideo", "video")
-    data = {"chat_id": chat_id, "caption": "✅ @alltypesaver_bot orqali yuklandi"}
+    data = {"chat_id": chat_id, "caption": "✅ @AllTypeSaverBot orqali yuklandi"}
     if kind == "audio":
         data["title"] = title[:64]
     else:
@@ -168,24 +169,97 @@ def find_output(workdir, kind):
     return max(files, key=os.path.getsize) if files else None
 
 
+class ShazamUnavailable(Exception):
+    """Shazam serveriga ulanib bo'lmadi yoki barcha urinishlar xato bilan tugadi."""
+
+
+def _probe_duration(path):
+    try:
+        out = subprocess.run(
+            ["ffprobe", "-v", "error", "-show_entries", "format=duration",
+             "-of", "csv=p=0", path],
+            capture_output=True, text=True, timeout=30, check=True).stdout.strip()
+        return float(out)
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _cut_clip(src, start, length, dst):
+    subprocess.run(
+        ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-t", str(length),
+         "-i", src, "-vn", "-ac", "1", "-ar", "44100", "-b:a", "128k", dst],
+        check=True, timeout=60)
+
+
+async def _recognize_once(path):
+    # `async with` — aiohttp sessiyasi to'g'ri yopiladi; wait_for — qayta urinishlarda qotib qolmaslik uchun
+    async with Shazam() as shazam:
+        return await asyncio.wait_for(shazam.recognize(path), timeout=25)
+
+
 def find_original_song(file_path):
     """
     Audio fayl bo'yicha Shazam orqali original qo'shiqni aniqlaydi.
-    Topilsa {"title", "artist", "url", "cover"} lug'atini, aks holda None qaytaradi.
-    shazamio asinxron, shuning uchun alohida oqimda asyncio.run() ishlatamiz.
-    """
-    async def _recognize():
-        return await Shazam().recognize(file_path)
+    Topilsa {"title", "artist", "url", "cover"}, topilmasa None qaytaradi.
+    Shazam'ga ulanib bo'lmasa ShazamUnavailable ko'taradi.
 
-    result = asyncio.run(_recognize())
-    track = (result or {}).get("track")
+    Shazam faqat qisqa bo'lakni tekshiradi, shuning uchun audioning bir necha
+    joyidan (20%, 50%, 80% va boshi) 15 soniyalik bo'laklar kesib sinaymiz —
+    o'rtada gap yoki sukunat bo'lsa ham qo'shiq boshqa joyda topiladi.
+    """
+    duration = _probe_duration(file_path)
+    clip_len = 15
+    if duration and duration > clip_len + 2:
+        starts = [duration * f for f in (0.5, 0.2, 0.8, 0.0)]
+        starts = [min(st, duration - clip_len) for st in starts]
+    else:
+        starts = [0.0]
+
+    workdir = os.path.dirname(file_path)
+    errors = 0
+    for i, start in enumerate(starts):
+        clip = os.path.join(workdir, f"_clip{i}.mp3")
+        try:
+            _cut_clip(file_path, round(start, 1), clip_len, clip)
+            result = asyncio.run(_recognize_once(clip))
+        except Exception as exc:  # noqa: BLE001
+            errors += 1
+            log.warning("Shazam urinish %d (%.0fs) xatosi: %s: %s",
+                        i + 1, start, type(exc).__name__, exc)
+            continue
+
+        track = (result or {}).get("track")
+        log.info("Shazam urinish %d (%.0fs): %s", i + 1, start,
+                 "TOPILDI" if track else f"topilmadi (matches={len((result or {}).get('matches', []))})")
+        if track:
+            return {
+                "title": track.get("title") or "Noma'lum",
+                "artist": track.get("subtitle") or "Noma'lum ijrochi",
+                "url": track.get("url"),
+                "cover": (track.get("images") or {}).get("coverart"),
+            }
+
+    if errors == len(starts):
+        raise ShazamUnavailable("barcha urinishlar xato bilan tugadi")
+    return None
+
+
+def song_from_metadata(info):
+    """
+    Zaxira usul: TikTok/YouTube/Instagram o'zi bergan musiqa ma'lumoti
+    (yt-dlp `track` / `artist` maydonlari). Shazam topmasa shundan foydalanamiz.
+    """
+    info = info or {}
+    track = info.get("track")
+    artist = info.get("artist") or ", ".join(info.get("artists") or [])
     if not track:
         return None
+    query = requests.utils.quote(f"{artist} {track}".strip())
     return {
-        "title": track.get("title") or "Noma'lum",
-        "artist": track.get("subtitle") or "Noma'lum ijrochi",
-        "url": track.get("url"),
-        "cover": (track.get("images") or {}).get("coverart"),
+        "title": track,
+        "artist": artist or "Noma'lum ijrochi",
+        "url": f"https://www.youtube.com/results?search_query={query}",
+        "cover": None,
     }
 
 
@@ -225,10 +299,21 @@ def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
 
             if kind == "song":
                 edit_text(chat_id, status_msg_id, "🔎 Qo'shiq aniqlanmoqda...")
-                song = find_original_song(path)
+                song, shazam_down = None, False
+                try:
+                    song = find_original_song(path)
+                except ShazamUnavailable as exc:
+                    shazam_down = True
+                    log.error("Shazam ishlamadi: %s", exc)
+                if not song:
+                    song = song_from_metadata(info)  # zaxira
                 if song:
                     send_song_result(chat_id, song)
                     tg("deleteMessage", chat_id=chat_id, message_id=status_msg_id)
+                elif shazam_down:
+                    edit_text(chat_id, status_msg_id,
+                              "⚠️ Qo'shiq aniqlash xizmatiga (Shazam) ulanib bo'lmadi. "
+                              "Keyinroq qayta urinib ko'ring.")
                 else:
                     edit_text(chat_id, status_msg_id,
                               "😕 Afsus, bu audiodagi qo'shiqni aniqlay olmadim.\n"
