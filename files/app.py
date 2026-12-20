@@ -14,6 +14,7 @@ Muhit o'zgaruvchilari:
   YT_COOKIES      (ixtiyoriy) cookies.txt yo'li (masalan /etc/secrets/cookies.txt)
 """
 
+import asyncio
 import glob
 import html
 import logging
@@ -26,6 +27,7 @@ import uuid
 import requests
 import yt_dlp
 from flask import Flask, jsonify, request
+from shazamio import Shazam
 
 # --------------------------------------------------------------------------- #
 # Sozlamalar
@@ -41,6 +43,7 @@ API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DOWNLOAD_ROOT = "/tmp/yt_downloads"
 TG_FILE_LIMIT = 50 * 1024 * 1024        # Telegram Bot API: 50 MB
 HARD_DOWNLOAD_LIMIT = 500 * 1024 * 1024  # serverni himoya qilish uchun
+SONG_MAX_DURATION = 15 * 60              # original qo'shiq qidirish: max 15 daqiqa
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 # Bir vaqtda ko'pi bilan 2 ta yuklash (Render'ning kichik rejalarida RAM/CPU uchun)
@@ -64,6 +67,7 @@ WELCOME_TEXT = (
     "📌 <b>Qanday ishlatiladi?</b>\n"
     "1. Menga havola (link) yuboring\n"
     "2. <b>🎵 Audio (MP3)</b> yoki <b>🎬 Video (MP4)</b> tugmasini tanlang\n"
+    "    (yoki <b>🔎 Original qo'shiqni topish</b> — videodagi musiqa nomini aniqlayman)\n"
     "3. Bir oz kuting — fayl tayyor bo'ladi! ✅\n\n"
     "⚠️ Telegram cheklovi sababli <b>50 MB</b> dan katta fayllarni yubora olmayman.\n\n"
     "Boshlash uchun havolani yuboring 👇"
@@ -133,7 +137,12 @@ def build_ydl_opts(kind, workdir):
     if YT_COOKIES and os.path.isfile(YT_COOKIES):
         opts["cookiefile"] = YT_COOKIES
 
-    if kind == "audio":
+    if kind == "song":
+        # Faqat qisqa kontent: uzun videolarni yuklab o'tirmaymiz
+        opts["match_filter"] = yt_dlp.utils.match_filter_func(
+            f"duration <= {SONG_MAX_DURATION}")
+
+    if kind in ("audio", "song"):
         opts.update({
             "format": "bestaudio/best",
             "postprocessors": [{
@@ -152,11 +161,44 @@ def build_ydl_opts(kind, workdir):
 
 def find_output(workdir, kind):
     """Yuklangan yakuniy faylni topadi."""
-    ext = "mp3" if kind == "audio" else "mp4"
+    ext = "mp4" if kind == "video" else "mp3"
     files = glob.glob(os.path.join(workdir, f"*.{ext}"))
     if not files:  # zaxira: papkadagi istalgan fayl
         files = [f for f in glob.glob(os.path.join(workdir, "*")) if os.path.isfile(f)]
     return max(files, key=os.path.getsize) if files else None
+
+
+def find_original_song(file_path):
+    """
+    Audio fayl bo'yicha Shazam orqali original qo'shiqni aniqlaydi.
+    Topilsa {"title", "artist", "url", "cover"} lug'atini, aks holda None qaytaradi.
+    shazamio asinxron, shuning uchun alohida oqimda asyncio.run() ishlatamiz.
+    """
+    async def _recognize():
+        return await Shazam().recognize(file_path)
+
+    result = asyncio.run(_recognize())
+    track = (result or {}).get("track")
+    if not track:
+        return None
+    return {
+        "title": track.get("title") or "Noma'lum",
+        "artist": track.get("subtitle") or "Noma'lum ijrochi",
+        "url": track.get("url"),
+        "cover": (track.get("images") or {}).get("coverart"),
+    }
+
+
+def send_song_result(chat_id, song):
+    text = (f"🎶 <b>{html.escape(song['title'])}</b>\n"
+            f"👤 {html.escape(song['artist'])}")
+    if song.get("url"):
+        text += f"\n\n🔗 <a href=\"{html.escape(song['url'], quote=True)}\">Shazam'da ochish</a>"
+    if song.get("cover"):
+        tg("sendPhoto", chat_id=chat_id, photo=song["cover"],
+           caption=text, parse_mode="HTML")
+    else:
+        send_text(chat_id, text)
 
 
 def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
@@ -177,7 +219,20 @@ def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
             path = find_output(workdir, kind)
             if not path:
                 edit_text(chat_id, status_msg_id,
-                          "❌ Faylni yuklab bo'lmadi (u juda katta bo'lishi mumkin).")
+                          "❌ Faylni yuklab bo'lmadi (u juda katta yoki qo'shiq qidirish uchun "
+                          "juda uzun bo'lishi mumkin — 15 daqiqagacha bo'lsin).")
+                return
+
+            if kind == "song":
+                edit_text(chat_id, status_msg_id, "🔎 Qo'shiq aniqlanmoqda...")
+                song = find_original_song(path)
+                if song:
+                    send_song_result(chat_id, song)
+                    tg("deleteMessage", chat_id=chat_id, message_id=status_msg_id)
+                else:
+                    edit_text(chat_id, status_msg_id,
+                              "😕 Afsus, bu audiodagi qo'shiqni aniqlay olmadim.\n"
+                              "Musiqa aniq eshitiladigan boshqa havolani sinab ko'ring.")
                 return
 
             size = os.path.getsize(path)
@@ -233,6 +288,8 @@ def handle_message(msg):
     keyboard = {"inline_keyboard": [[
         {"text": "🎵 Audio (MP3)", "callback_data": "dl:audio"},
         {"text": "🎬 Video (MP4)", "callback_data": "dl:video"},
+    ], [
+        {"text": "🔎 Original qo'shiqni topish", "callback_data": "dl:song"},
     ]]}
     # Foydalanuvchi xabariga reply qilamiz — callbackda havolani shu yerdan olamiz
     # (holatni saqlash shart emas, bir nechta worker bilan ham ishlaydi).
@@ -251,7 +308,10 @@ def handle_callback(cq):
     if not data.startswith("dl:") or chat_id is None:
         tg("answerCallbackQuery", callback_query_id=cq["id"])
         return
-    kind = "audio" if data == "dl:audio" else "video"
+    kind = {"dl:audio": "audio", "dl:video": "video", "dl:song": "song"}.get(data)
+    if kind is None:
+        tg("answerCallbackQuery", callback_query_id=cq["id"])
+        return
 
     original = message.get("reply_to_message") or {}
     text = original.get("text") or original.get("caption") or ""
