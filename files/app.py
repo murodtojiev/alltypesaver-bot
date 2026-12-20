@@ -103,7 +103,7 @@ def edit_text(chat_id, message_id, text):
 def send_file(chat_id, kind, path, title):
     """Faylni multipart orqali yuboradi. kind: 'audio' | 'video'."""
     method, field = ("sendAudio", "audio") if kind == "audio" else ("sendVideo", "video")
-    data = {"chat_id": chat_id, "caption": "✅ @AllTypeSaverBot orqali yuklandi"}
+    data = {"chat_id": chat_id, "caption": "✅ @alltypesaver_bot orqali yuklandi"}
     if kind == "audio":
         data["title"] = title[:64]
     else:
