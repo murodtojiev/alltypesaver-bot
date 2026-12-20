@@ -18,12 +18,14 @@ Muhit o'zgaruvchilari:
 import asyncio
 import glob
 import html
+import json
 import logging
 import os
 import re
 import shutil
 import subprocess
 import threading
+import traceback
 import uuid
 
 import requests
@@ -47,6 +49,8 @@ DOWNLOAD_ROOT = "/tmp/yt_downloads"
 TG_FILE_LIMIT = 50 * 1024 * 1024        # Telegram Bot API: 50 MB
 HARD_DOWNLOAD_LIMIT = 500 * 1024 * 1024  # serverni himoya qilish uchun
 SONG_MAX_DURATION = 15 * 60              # original qo'shiq qidirish: max 15 daqiqa
+SONG_CLIP_OFFSET = 5                     # kesib olish boshlanishi (soniya): ffmpeg -ss 5
+SONG_CLIP_SECONDS = 12                   # kesib olinadigan bo'lak uzunligi: ffmpeg -t 12
 URL_RE = re.compile(r"https?://\S+", re.IGNORECASE)
 
 # Bir vaqtda ko'pi bilan 2 ta yuklash (Render'ning kichik rejalarida RAM/CPU uchun)
@@ -143,7 +147,7 @@ def build_ydl_opts(kind, workdir):
     if kind == "song":
         # Faqat qisqa kontent: uzun videolarni yuklab o'tirmaymiz
         opts["match_filter"] = yt_dlp.utils.match_filter_func(
-            f"duration <= {SONG_MAX_DURATION}")
+            f"duration <=? {SONG_MAX_DURATION}")  # "?" — davomiyligi noma'lum videolarni ham o'tkazadi
 
     if kind in ("audio", "song"):
         opts.update({
@@ -187,29 +191,45 @@ def _probe_duration(path):
 
 
 def _cut_clip(src, start, length, dst):
-    subprocess.run(
+    """ffmpeg bilan `start`-soniyadan `length` soniyalik mono MP3 bo'lak kesadi (-ss <start> -t <length>)."""
+    proc = subprocess.run(
         ["ffmpeg", "-y", "-loglevel", "error", "-ss", str(start), "-t", str(length),
          "-i", src, "-vn", "-ac", "1", "-ar", "44100", "-b:a", "128k", dst],
-        check=True, timeout=60)
+        capture_output=True, text=True, timeout=60)
+    if proc.returncode != 0:
+        raise RuntimeError(f"ffmpeg xatosi (kod {proc.returncode}): {proc.stderr.strip()[:500]}")
+    if not os.path.isfile(dst) or os.path.getsize(dst) < 1024:
+        raise RuntimeError("ffmpeg bo'sh fayl yaratdi (audio juda qisqa bo'lishi mumkin)")
 
 
 async def _shazam_once(path):
-    # `async with` — aiohttp sessiyasi yopiladi; wait_for — qayta urinishlarda qotib qolmaslik uchun
+    # `async with` — aiohttp sessiyasi yopiladi; wait_for — qayta urinishlarda qotib qolmaslik uchun.
+    # Yangi API: await shazam.recognize(path)  (recognize_song eskirgan).
     async with Shazam() as shazam:
         return await asyncio.wait_for(shazam.recognize(path), timeout=25)
 
 
 def _recognize_shazam(clip):
-    """Shazam: topilsa song dict, topilmasa None; xatoda exception."""
-    result = asyncio.run(_shazam_once(clip))
-    track = (result or {}).get("track")
+    """
+    Shazam: topilsa song dict, topilmasa None; xatoda exception.
+    Oqim (Thread) ichida chaqirilgani uchun asyncio.run() ishlatiladi: har chaqiruvda
+    yangi event loop yaratiladi va yopiladi — Flask/gunicorn oqimlarida xavfsiz.
+    """
+    out = asyncio.run(_shazam_once(clip))
+    # Render loglarida ko'rinishi uchun Shazam'ning xom javobi (qisqartirilgan)
+    log.info("Shazam javobi (out): %s",
+             json.dumps(out, ensure_ascii=False, default=str)[:2000])
+    track = (out or {}).get("track")
     if not track:
+        log.info("Shazam: 'track' yo'q (matches=%s)", len((out or {}).get("matches", [])))
         return None
+    log.info("Shazam topdi: %s — %s", track.get("subtitle"), track.get("title"))
     return {
         "title": track.get("title") or "Noma'lum",
         "artist": track.get("subtitle") or "Noma'lum ijrochi",
         "url": track.get("url"),
         "cover": (track.get("images") or {}).get("coverart"),
+        "source": "shazam",
     }
 
 
@@ -224,6 +244,8 @@ def _recognize_audd(clip):
         )
     r.raise_for_status()
     data = r.json()
+    log.info("AudD javobi (HTTP %s): %s", r.status_code,
+             json.dumps(data, ensure_ascii=False, default=str)[:1000])
     if data.get("status") != "success":
         # masalan: #901 limit tugagan, #900 token noto'g'ri
         raise RuntimeError(f"AudD xatosi: {data.get('error')}")
@@ -236,34 +258,55 @@ def _recognize_audd(clip):
         "artist": res.get("artist") or "Noma'lum ijrochi",
         "url": res.get("song_link"),
         "cover": images[0].get("url") if images else None,
+        "source": "audd",
     }
+
+
+def _clip_offsets(duration):
+    """
+    Bo'lak boshlanish nuqtalari. Birinchisi — so'ralganidek 5-soniya (-ss 5 -t 12);
+    topilmasa o'rta va 80% joyidan ham sinaymiz (boshida gap/sukunat bo'lishi mumkin).
+    """
+    need = SONG_CLIP_OFFSET + SONG_CLIP_SECONDS
+    if not duration or duration < need:
+        return [0.0]  # juda qisqa yoki davomiyligi noma'lum — boshidan olamiz
+    last = duration - SONG_CLIP_SECONDS
+    offsets = []
+    for off in (float(SONG_CLIP_OFFSET), duration * 0.5, duration * 0.8):
+        off = round(min(off, last), 1)
+        if all(abs(off - o) >= SONG_CLIP_SECONDS / 2 for o in offsets):
+            offsets.append(off)
+    return offsets
 
 
 def _scan_clips(file_path, name, recognizer):
     """
-    Audioning bir necha joyidan 15 soniyalik bo'laklar kesib, `recognizer` bilan sinaydi
-    (20%, 50%, 80% va boshi): o'rtada gap yoki sukunat bo'lsa ham qo'shiq boshqa joyda topiladi.
+    Audiodan 12 soniyalik bo'laklar kesib (avval -ss 5), `recognizer` bilan sinaydi.
     Topilsa song dict, topilmasa None. Hamma urinish xato bilan tugasa RecognitionUnavailable.
+    Kesilgan vaqtinchalik bo'lak har urinishdan keyin `finally` da o'chiriladi.
     """
     duration = _probe_duration(file_path)
-    clip_len = 15
-    if duration and duration > clip_len + 2:
-        starts = [min(duration * f, duration - clip_len) for f in (0.5, 0.2, 0.8, 0.0)]
-    else:
-        starts = [0.0]
+    starts = _clip_offsets(duration)
+    log.info("%s: audio davomiyligi=%.1fs, urinish nuqtalari=%s", name, duration, starts)
 
     workdir = os.path.dirname(file_path)
     errors = 0
     for i, start in enumerate(starts):
         clip = os.path.join(workdir, f"_{name}_clip{i}.mp3")
         try:
-            _cut_clip(file_path, round(start, 1), clip_len, clip)
+            _cut_clip(file_path, start, SONG_CLIP_SECONDS, clip)
             song = recognizer(clip)
         except Exception as exc:  # noqa: BLE001
             errors += 1
-            log.warning("%s urinish %d (%.0fs) xatosi: %s: %s",
-                        name, i + 1, start, type(exc).__name__, exc)
+            # To'liq traceback — Render loglarida aniq sabab ko'rinishi uchun
+            log.error("%s urinish %d (%.0fs) XATO: %s: %s\n%s",
+                      name, i + 1, start, type(exc).__name__, exc, traceback.format_exc())
             continue
+        finally:
+            try:
+                os.remove(clip)
+            except OSError:
+                pass
         log.info("%s urinish %d (%.0fs): %s", name, i + 1, start,
                  "TOPILDI" if song else "topilmadi")
         if song:
@@ -314,13 +357,16 @@ def song_from_metadata(info):
     track = info.get("track")
     artist = info.get("artist") or ", ".join(info.get("artists") or [])
     if not track:
+        log.info("yt-dlp metadata'da track/artist yo'q")
         return None
+    log.info("yt-dlp metadata'dan zaxira natija: %s — %s", artist, track)
     query = requests.utils.quote(f"{artist} {track}".strip())
     return {
         "title": track,
         "artist": artist or "Noma'lum ijrochi",
         "url": f"https://www.youtube.com/results?search_query={query}",
         "cover": None,
+        "source": "metadata",
     }
 
 
@@ -328,7 +374,10 @@ def send_song_result(chat_id, song):
     text = (f"🎶 <b>{html.escape(song['title'])}</b>\n"
             f"👤 {html.escape(song['artist'])}")
     if song.get("url"):
-        text += f"\n\n🔗 <a href=\"{html.escape(song['url'], quote=True)}\">Shazam'da ochish</a>"
+        label = {"shazam": "Shazam'da ochish",
+                 "audd": "Tinglash / batafsil",
+                 "metadata": "YouTube'da qidirish"}.get(song.get("source"), "Havola")
+        text += f"\n\n🔗 <a href=\"{html.escape(song['url'], quote=True)}\">{label}</a>"
     if song.get("cover"):
         tg("sendPhoto", chat_id=chat_id, photo=song["cover"],
            caption=text, parse_mode="HTML")
@@ -367,7 +416,8 @@ def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
                     shazam_down = True
                     log.error("Qo'shiq aniqlash ishlamadi: %s", exc)
                 if not song:
-                    song = song_from_metadata(info)  # zaxira
+                    song = song_from_metadata(info)  # zaxira: yt-dlp track/artist
+                log.info("Yakuniy natija (%s): %s", url, song or "topilmadi")
                 if song:
                     send_song_result(chat_id, song)
                     tg("deleteMessage", chat_id=chat_id, message_id=status_msg_id)
