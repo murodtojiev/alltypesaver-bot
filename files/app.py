@@ -12,6 +12,7 @@ Muhit o'zgaruvchilari:
   BOT_TOKEN       (majburiy)  BotFather'dan olingan token
   WEBHOOK_SECRET  (ixtiyoriy) setWebhook'dagi secret_token bilan bir xil bo'lsin
   YT_COOKIES      (ixtiyoriy) cookies.txt yo'li (masalan /etc/secrets/cookies.txt)
+  AUDD_API_TOKEN  (ixtiyoriy) AudD.io tokeni — "Original qo'shiqni topish" uchun asosiy xizmat
 """
 
 import asyncio
@@ -39,6 +40,7 @@ if not BOT_TOKEN:
 
 WEBHOOK_SECRET = os.environ.get("WEBHOOK_SECRET")
 YT_COOKIES = os.environ.get("YT_COOKIES")
+AUDD_API_TOKEN = os.environ.get("AUDD_API_TOKEN")  # dashboard.audd.io (ixtiyoriy, tavsiya etiladi)
 
 API_URL = f"https://api.telegram.org/bot{BOT_TOKEN}"
 DOWNLOAD_ROOT = "/tmp/yt_downloads"
@@ -169,8 +171,8 @@ def find_output(workdir, kind):
     return max(files, key=os.path.getsize) if files else None
 
 
-class ShazamUnavailable(Exception):
-    """Shazam serveriga ulanib bo'lmadi yoki barcha urinishlar xato bilan tugadi."""
+class RecognitionUnavailable(Exception):
+    """Qo'shiq aniqlash xizmatlariga ulanib bo'lmadi (barcha urinishlar xato)."""
 
 
 def _probe_duration(path):
@@ -191,56 +193,115 @@ def _cut_clip(src, start, length, dst):
         check=True, timeout=60)
 
 
-async def _recognize_once(path):
-    # `async with` — aiohttp sessiyasi to'g'ri yopiladi; wait_for — qayta urinishlarda qotib qolmaslik uchun
+async def _shazam_once(path):
+    # `async with` — aiohttp sessiyasi yopiladi; wait_for — qayta urinishlarda qotib qolmaslik uchun
     async with Shazam() as shazam:
         return await asyncio.wait_for(shazam.recognize(path), timeout=25)
 
 
-def find_original_song(file_path):
-    """
-    Audio fayl bo'yicha Shazam orqali original qo'shiqni aniqlaydi.
-    Topilsa {"title", "artist", "url", "cover"}, topilmasa None qaytaradi.
-    Shazam'ga ulanib bo'lmasa ShazamUnavailable ko'taradi.
+def _recognize_shazam(clip):
+    """Shazam: topilsa song dict, topilmasa None; xatoda exception."""
+    result = asyncio.run(_shazam_once(clip))
+    track = (result or {}).get("track")
+    if not track:
+        return None
+    return {
+        "title": track.get("title") or "Noma'lum",
+        "artist": track.get("subtitle") or "Noma'lum ijrochi",
+        "url": track.get("url"),
+        "cover": (track.get("images") or {}).get("coverart"),
+    }
 
-    Shazam faqat qisqa bo'lakni tekshiradi, shuning uchun audioning bir necha
-    joyidan (20%, 50%, 80% va boshi) 15 soniyalik bo'laklar kesib sinaymiz —
-    o'rtada gap yoki sukunat bo'lsa ham qo'shiq boshqa joyda topiladi.
+
+def _recognize_audd(clip):
+    """AudD.io: topilsa song dict, topilmasa None; xatoda exception."""
+    with open(clip, "rb") as fh:
+        r = requests.post(
+            "https://api.audd.io/",
+            data={"api_token": AUDD_API_TOKEN, "return": "spotify,apple_music"},
+            files={"file": fh},
+            timeout=30,
+        )
+    r.raise_for_status()
+    data = r.json()
+    if data.get("status") != "success":
+        # masalan: #901 limit tugagan, #900 token noto'g'ri
+        raise RuntimeError(f"AudD xatosi: {data.get('error')}")
+    res = data.get("result")
+    if not res:
+        return None
+    images = ((res.get("spotify") or {}).get("album") or {}).get("images") or []
+    return {
+        "title": res.get("title") or "Noma'lum",
+        "artist": res.get("artist") or "Noma'lum ijrochi",
+        "url": res.get("song_link"),
+        "cover": images[0].get("url") if images else None,
+    }
+
+
+def _scan_clips(file_path, name, recognizer):
+    """
+    Audioning bir necha joyidan 15 soniyalik bo'laklar kesib, `recognizer` bilan sinaydi
+    (20%, 50%, 80% va boshi): o'rtada gap yoki sukunat bo'lsa ham qo'shiq boshqa joyda topiladi.
+    Topilsa song dict, topilmasa None. Hamma urinish xato bilan tugasa RecognitionUnavailable.
     """
     duration = _probe_duration(file_path)
     clip_len = 15
     if duration and duration > clip_len + 2:
-        starts = [duration * f for f in (0.5, 0.2, 0.8, 0.0)]
-        starts = [min(st, duration - clip_len) for st in starts]
+        starts = [min(duration * f, duration - clip_len) for f in (0.5, 0.2, 0.8, 0.0)]
     else:
         starts = [0.0]
 
     workdir = os.path.dirname(file_path)
     errors = 0
     for i, start in enumerate(starts):
-        clip = os.path.join(workdir, f"_clip{i}.mp3")
+        clip = os.path.join(workdir, f"_{name}_clip{i}.mp3")
         try:
             _cut_clip(file_path, round(start, 1), clip_len, clip)
-            result = asyncio.run(_recognize_once(clip))
+            song = recognizer(clip)
         except Exception as exc:  # noqa: BLE001
             errors += 1
-            log.warning("Shazam urinish %d (%.0fs) xatosi: %s: %s",
-                        i + 1, start, type(exc).__name__, exc)
+            log.warning("%s urinish %d (%.0fs) xatosi: %s: %s",
+                        name, i + 1, start, type(exc).__name__, exc)
             continue
-
-        track = (result or {}).get("track")
-        log.info("Shazam urinish %d (%.0fs): %s", i + 1, start,
-                 "TOPILDI" if track else f"topilmadi (matches={len((result or {}).get('matches', []))})")
-        if track:
-            return {
-                "title": track.get("title") or "Noma'lum",
-                "artist": track.get("subtitle") or "Noma'lum ijrochi",
-                "url": track.get("url"),
-                "cover": (track.get("images") or {}).get("coverart"),
-            }
+        log.info("%s urinish %d (%.0fs): %s", name, i + 1, start,
+                 "TOPILDI" if song else "topilmadi")
+        if song:
+            return song
 
     if errors == len(starts):
-        raise ShazamUnavailable("barcha urinishlar xato bilan tugadi")
+        raise RecognitionUnavailable(f"{name}: barcha urinishlar xato bilan tugadi")
+    return None
+
+
+def find_original_song(file_path):
+    """
+    Original qo'shiqni aniqlaydi. Topilsa {"title", "artist", "url", "cover"}, topilmasa None.
+    Hech bir xizmatga ulanib bo'lmasa RecognitionUnavailable ko'taradi.
+
+    Tartib: AudD (AUDD_API_TOKEN bo'lsa) -> Shazam. AudD ishlab, lekin topolmasa,
+    sekin Shazam urinishlari o'tkazib yuboriladi.
+    """
+    providers = []
+    if AUDD_API_TOKEN:
+        providers.append(("AudD", _recognize_audd))
+    providers.append(("Shazam", _recognize_shazam))
+
+    any_worked = False
+    for name, fn in providers:
+        try:
+            song = _scan_clips(file_path, name, fn)
+        except RecognitionUnavailable as exc:
+            log.error("%s", exc)
+            continue
+        any_worked = True
+        if song:
+            return song
+        if name == "AudD":
+            break
+
+    if not any_worked:
+        raise RecognitionUnavailable("hech bir xizmat javob bermadi")
     return None
 
 
@@ -302,9 +363,9 @@ def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
                 song, shazam_down = None, False
                 try:
                     song = find_original_song(path)
-                except ShazamUnavailable as exc:
+                except RecognitionUnavailable as exc:
                     shazam_down = True
-                    log.error("Shazam ishlamadi: %s", exc)
+                    log.error("Qo'shiq aniqlash ishlamadi: %s", exc)
                 if not song:
                     song = song_from_metadata(info)  # zaxira
                 if song:
@@ -312,7 +373,7 @@ def download_and_send(chat_id, status_msg_id, url, kind, callback_id):
                     tg("deleteMessage", chat_id=chat_id, message_id=status_msg_id)
                 elif shazam_down:
                     edit_text(chat_id, status_msg_id,
-                              "⚠️ Qo'shiq aniqlash xizmatiga (Shazam) ulanib bo'lmadi. "
+                              "⚠️ Qo'shiq aniqlash xizmatiga ulanib bo'lmadi. "
                               "Keyinroq qayta urinib ko'ring.")
                 else:
                     edit_text(chat_id, status_msg_id,
